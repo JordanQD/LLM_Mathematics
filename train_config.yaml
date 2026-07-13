@@ -1,0 +1,77 @@
+# checkpoint-351 的最终阶段真实训练配置（ms-swift 4.4.0）。
+# 完整训练链路：基础 LoRA SFT -> 结束标记加权 SFT -> DPO -> 本复杂度受限 SFT。
+
+external_plugins:
+  - svg_loss_scale_plugin.py
+
+# 基座从 ModelScope 下载：google/gemma-3-270m
+model: ./gemma-3-270m
+use_hf: true
+adapters:
+  # 本阶段从实验 D 的 checkpoint-203 继续；详见 report.md。
+  - outputs/phase5_dpo_r8_lr1e-5/checkpoint-203
+template: gemma3_text
+template_backend: swift
+device_map:
+  "": xpu
+
+# 219 条原始训练样本经确定性复杂度筛选后保留 117 条；valid 不参与训练。
+dataset:
+  - data/complexity_limited/train_budgeted.jsonl
+val_dataset:
+  - data/complexity_limited/valid_budgeted.jsonl
+dataset_shuffle: true
+val_dataset_shuffle: false
+split_dataset_ratio: 0.0
+strict: true
+streaming: true
+dataset_num_proc: 0
+
+tuner_backend: peft
+tuner_type: lora
+target_modules:
+  - all-linear
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.05
+
+max_length: 2048
+# args.json 中最终解析值为 delete；117 条模板最大 1692，实际未删除样本。
+truncation_strategy: delete
+# mask_prompt: true。ms-swift 4.4 由 loss_scale 实现 assistant-only loss，
+# 没有独立的 mask_prompt YAML 参数；prompt token 的训练权重为 0。
+loss_scale: svg_endpoint
+# svg_loss_scale_plugin.py 中的确切专项权重：
+# svg_close_token_weight = 2.0
+# end_of_turn_token_weight = 4.0
+
+torch_dtype: bfloat16
+attn_impl: eager
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: 351
+num_train_epochs: 3
+learning_rate: 5.0e-5
+lr_scheduler_type: linear
+warmup_ratio: 0.03
+weight_decay: 0.01
+optim: adamw_torch_fused
+adam_beta1: 0.9
+adam_beta2: 0.95
+
+# 第一次训练在 step 117 进入 teacher-forced eval 后异常退出且未存 checkpoint；
+# 正式运行关闭训练内 eval，最终保存 117/234/351。
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 117
+save_total_limit: 3
+load_best_model_at_end: false
+save_only_model: true
+
+output_dir: outputs/phase6_complexity_limited_sft
+add_version: false
+seed: 42
+data_seed: 42
+report_to:
+  - none

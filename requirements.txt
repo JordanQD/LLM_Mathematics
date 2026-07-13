@@ -1,0 +1,6 @@
+ms-swift==4.4.0
+modelscope
+transformers>=4.49
+peft>=0.19,<0.20
+safetensors
+# PyTorch 请按运行平台安装；本项目正式结果使用 2.13.0+xpu。
