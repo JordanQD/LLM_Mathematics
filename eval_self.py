@@ -1,7 +1,8 @@
-"""在完整 valid.jsonl 上复现基座与最终 LoRA 的 Raw 自评。
+"""在完整 valid.jsonl 上复现基座、最终 LoRA Raw 与 XML repair 自评。
 
-配置集中在文件开头。脚本不使用停止词、不做 XML 修复，两个模型严格共享
-同一批 prompt、顺序和解码参数，最终写出一个 results.json。
+两个模型严格共享同一批 prompt、顺序和 Raw 解码参数。正式基座对比只使用
+Raw；随后对微调 Raw 的副本执行确定性 XML repair，并把工程指标单列写入
+results.json，绝不覆盖或冒充模型原始输出。
 """
 
 from __future__ import annotations
@@ -21,10 +22,11 @@ from repair_svg import repair_svg_document
 from reward import evaluate_svg
 
 
-BASE_MODEL_DIR = Path("gemma-3-270m")
-ADAPTER_DIR = Path("adapter")
-VALID_DATASET = Path("valid.jsonl")
-RESULTS_PATH = Path("results.json")
+PROJECT_ROOT = Path(__file__).resolve().parent
+BASE_MODEL_DIR = PROJECT_ROOT / "gemma-3-270m"
+ADAPTER_DIR = PROJECT_ROOT / "adapter"
+VALID_DATASET = PROJECT_ROOT / "valid.jsonl"
+RESULTS_PATH = PROJECT_ROOT / "results.json"
 
 MODEL_NAME = "google/gemma-3-270m"
 SEED = 42
@@ -78,6 +80,8 @@ def resolve_device() -> str:
 def run_model(requests: list[dict[str, Any]], adapter: Path | None) -> list[dict[str, Any]]:
     """使用 ms-swift 的 Gemma 模板执行固定 Raw 解码。"""
 
+    if BATCH_SIZE <= 0:
+        raise ValueError("BATCH_SIZE 必须大于 0")
     device = resolve_device()
     dtype = torch.bfloat16 if device in {"xpu", "cuda"} else torch.float32
     engine = TransformersEngine(
@@ -101,28 +105,31 @@ def run_model(requests: list[dict[str, Any]], adapter: Path | None) -> list[dict
         stream=False,
         return_details=True,
     )
-    responses = engine.infer(
-        [InferRequest(messages=row["messages"]) for row in requests],
-        request_config=config,
-        use_tqdm=False,
-    )
     outputs: list[dict[str, Any]] = []
-    for request, response in zip(requests, responses):
-        choice = response.choices[0]
-        text = str(choice.message.content).strip()
-        evaluation = evaluate_svg(request["prompt"], text)
-        outputs.append(
-            {
-                "id": request["id"],
-                "prompt": request["prompt"],
-                "reference_svg": request["reference_svg"],
-                "output": text,
-                "generated_tokens": int(response.usage.completion_tokens),
-                "finish_reason": choice.finish_reason or "unknown",
-                "hit_max_new_tokens": (choice.finish_reason == "length"),
-                "reward": evaluation,
-            }
+    for batch_start in range(0, len(requests), BATCH_SIZE):
+        batch = requests[batch_start:batch_start + BATCH_SIZE]
+        responses = engine.infer(
+            [InferRequest(messages=row["messages"]) for row in batch],
+            request_config=config,
+            use_tqdm=False,
         )
+        for request, response in zip(batch, responses):
+            choice = response.choices[0]
+            text = str(choice.message.content).strip()
+            evaluation = evaluate_svg(request["prompt"], text)
+            outputs.append(
+                {
+                    "id": request["id"],
+                    "prompt": request["prompt"],
+                    "reference_svg": request["reference_svg"],
+                    "output": text,
+                    "generated_tokens": int(response.usage.completion_tokens),
+                    "finish_reason": choice.finish_reason or "unknown",
+                    "hit_max_new_tokens": (choice.finish_reason == "length"),
+                    "reward": evaluation,
+                }
+            )
+        print(f"已完成 {len(outputs)}/{len(requests)} 条", flush=True)
     del engine
     gc.collect()
     if device == "xpu":
@@ -261,7 +268,16 @@ def main() -> None:
     dataset_hash = hashlib.sha256(VALID_DATASET.read_bytes()).hexdigest()
     results = build_results(requests, base_rows, finetuned_rows, dataset_hash, repaired_rows)
     RESULTS_PATH.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({key: results[key] for key in ("base_model", "finetuned_model", "delta")}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                key: results[key]
+                for key in ("base_model", "finetuned_model", "delta", "engineering_postprocess")
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":
